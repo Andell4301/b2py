@@ -633,12 +633,13 @@ class B2Client:
     ) -> FileVersion:
         """Upload with the B2 retry rules applied: fetch an upload URL, and on a retryable failure back off
         (honouring Retry-After) and try again, replacing the URL when the failure says it is spent."""
-        pool = self.upload_url_pool(bucket_id)
+        pool = self.upload_url_pool(bucket_id, 1)
         return await pool.upload_file(file_name, data=data, file_path=file_path, max_attempts=max_attempts, **kwargs)
 
-    def upload_url_pool(self, bucket_id: str) -> UploadUrlPool:
-        """A pool of upload URLs for ``bucket_id``; see :class:`UploadUrlPool`."""
-        return UploadUrlPool(self, bucket_id)
+    def upload_url_pool(self, bucket_id: str, max_in_flight: int) -> UploadUrlPool:
+        """A pool of upload URLs for ``bucket_id`` that runs at most ``max_in_flight`` uploads at once; see
+        :class:`UploadUrlPool`."""
+        return UploadUrlPool(self, bucket_id, max_in_flight)
 
     async def delete_file_version(
         self, file_name: str, file_id: str, bypass_governance: bool = False
@@ -1201,19 +1202,22 @@ class UploadUrlPool:
     """Upload URLs for one bucket, shared between concurrent uploads.
 
     B2 hands out upload URLs that only one upload may use at a time, so a concurrent uploader needs one per
-    in-flight upload. The pool grows on demand: an upload checks a URL out (fetching a fresh one when none is
-    idle), returns it on success, and applies the B2 upload rules on failure -- the URL is discarded when its
-    token expired, the request timed out, the server answered 5xx or the connection broke, and kept through
-    a 429.
+    in-flight upload. The pool grows on demand up to ``max_in_flight``: an upload checks a URL out (fetching
+    a fresh one when none is idle), returns it on success, and applies the B2 upload rules on failure -- the
+    URL is discarded when its token expired, the request timed out, the server answered 5xx or the
+    connection broke, and kept through a 429. Once ``max_in_flight`` uploads are running, further calls wait
+    for one to finish, so the pool never holds more URLs than that.
     """
 
-    def __init__(self, client: B2Client, bucket_id: str) -> None:
+    def __init__(self, client: B2Client, bucket_id: str, max_in_flight: int) -> None:
         self.client = client
         self.bucket_id = bucket_id
+        self.max_in_flight = max(max_in_flight, 1)
+        self._in_flight = asyncio.Semaphore(self.max_in_flight)
         self._idle: list[UploadUrl] = []
 
     def __repr__(self) -> str:
-        return f"UploadUrlPool(bucket_id={self.bucket_id!r}, idle={self.idle_len})"
+        return f"UploadUrlPool(bucket_id={self.bucket_id!r}, max_in_flight={self.max_in_flight}, idle={self.idle_len})"
 
     @property
     def idle_len(self) -> int:
@@ -1221,10 +1225,10 @@ class UploadUrlPool:
         return len(self._idle)
 
     async def reserve(self, count: int) -> None:
-        """Fetch upload URLs until at least ``count`` are idle, so that the first ``count`` concurrent uploads
-        start without a round trip each and a bucket or credential problem surfaces here rather than once
-        per file."""
-        missing = max(count - self.idle_len, 0)
+        """Fetch upload URLs until at least ``count`` are idle (at most ``max_in_flight``, more could never be
+        in use), so that the first ``count`` concurrent uploads start without a round trip each and a bucket
+        or credential problem surfaces here rather than once per file."""
+        missing = max(min(count, self.max_in_flight) - self.idle_len, 0)
         fetched = await asyncio.gather(*(self.client.get_upload_url(self.bucket_id) for _ in range(missing)))
         self._idle.extend(fetched)
 
@@ -1249,10 +1253,22 @@ class UploadUrlPool:
         max_attempts: int = 5,
         **kwargs: Any,
     ) -> FileVersion:
-        """Upload a file with the B2 retry rules applied, using a pooled upload URL. The bytes are read and
-        hashed once and shared across attempts. After ``max_attempts`` failed uploads the last error is
-        raised; a failure that is not retryable is raised at once. An idle URL whose token has expired since
-        it was pooled (they last 24 hours) is simply dropped and does not count as an attempt."""
+        """Upload a file with the B2 retry rules applied, using a pooled upload URL; waits while
+        ``max_in_flight`` uploads are already running. The bytes are read and hashed once and shared across
+        attempts. After ``max_attempts`` failed uploads the last error is raised; a failure that is not
+        retryable is raised at once. An idle URL whose token has expired since it was pooled (they last 24
+        hours) is simply dropped and does not count as an attempt."""
+        async with self._in_flight:
+            return await self._upload_file(file_name, data, file_path, max_attempts, kwargs)
+
+    async def _upload_file(
+        self,
+        file_name: str | Path,
+        data: bytes | None,
+        file_path: Path | None,
+        max_attempts: int,
+        kwargs: dict[str, Any],
+    ) -> FileVersion:
         data = _upload_data(data, file_path)
         kwargs.setdefault("content_sha1", sha1(data).hexdigest())
 
