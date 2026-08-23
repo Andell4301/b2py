@@ -10,13 +10,19 @@ logger = logging.getLogger(__name__)
 class UnknownStrEnum(StrEnum):
     @classmethod
     def _missing_(cls, value: object) -> Self | None:
-        unknown = cls.__members__.get("UNKNOWN")
-
-        if unknown is None:
+        if not isinstance(value, str):
             return None
 
-        logger.warning("Unknown %s: %r", cls.__name__, value)
-        return cast("Self", unknown)
+        logger.warning("Unknown %s: %r (preserved verbatim)", cls.__name__, value)
+        pseudo = str.__new__(cls, value)
+        pseudo._name_ = value
+        pseudo._value_ = value
+        pseudo._b2_unknown_ = True
+        return cast("Self", pseudo)
+
+    @property
+    def is_unknown(self) -> bool:
+        return getattr(self, "_b2_unknown_", False)
 
     @classmethod
     def from_str(cls, value: str) -> Self:
@@ -54,7 +60,6 @@ class Capability(UnknownStrEnum):
     WRITE_FILE_RETENTIONS = "writeFileRetentions"
     WRITE_FILES = "writeFiles"
     WRITE_KEYS = "writeKeys"
-    UNKNOWN = "unknown"
 
 
 class BucketType(UnknownStrEnum):
@@ -63,7 +68,6 @@ class BucketType(UnknownStrEnum):
     RESTRICTED = "restricted"
     SNAPSHOT = "snapshot"
     SHARED = "shared"
-    UNKNOWN = "unknown"
 
 
 class CORSRuleOperation(UnknownStrEnum):
@@ -71,7 +75,6 @@ class CORSRuleOperation(UnknownStrEnum):
     DOWNLOAD_FILE_BY_ID = "b2_download_file_by_id"
     UPLOAD_FILE = "b2_upload_file"
     UPLOAD_PART = "b2_upload_part"
-    UNKNOWN = "unknown"
 
 
 class FileAction(UnknownStrEnum):
@@ -80,7 +83,6 @@ class FileAction(UnknownStrEnum):
     COPY = "copy"
     HIDE = "hide"
     FOLDER = "folder"
-    UNKNOWN = "unknown"
 
 
 class FileReplicationStatus(UnknownStrEnum):
@@ -88,16 +90,22 @@ class FileReplicationStatus(UnknownStrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     REPLICA = "replica"
-    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Self | None:
+        if isinstance(value, str):
+            lowered = value.lower()
+            for member in cls.__members__.values():
+                if member.value == lowered:
+                    return cast("Self", member)
+        return super()._missing_(value)
 
 
 class FileRetentionMode(UnknownStrEnum):
     GOVERNANCE = "governance"
     COMPLIANCE = "compliance"
-    UNKNOWN = "unknown"
 
 
 class LegalHoldStatus(UnknownStrEnum):
     ON = "on"
     OFF = "off"
-    UNKNOWN = "unknown"

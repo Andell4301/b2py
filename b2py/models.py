@@ -15,6 +15,8 @@ from b2py.enums import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from niquests import Response
 
 
@@ -735,6 +737,38 @@ class DownloadAuthorization:
         )
 
 
+def _parse_file_info(headers: Any) -> dict[str, str]:
+    file_info: dict[str, str] = {}
+    for k, v in headers.items():
+        if k.lower().startswith("x-bz-info-"):
+            file_info[k[len("X-Bz-Info-") :]] = unquote(v)
+    return file_info
+
+
+@dataclass
+class FileHeaders:
+    file_id: str
+    file_name: str
+    content_length: int
+    content_type: str
+    content_sha1: str | None = None
+    file_info: dict[str, str] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_response(cls, response: Response) -> FileHeaders:
+        headers = response.headers
+        return cls(
+            file_id=headers.get("X-Bz-File-Id", ""),
+            file_name=unquote(headers.get("X-Bz-File-Name", "")),
+            content_length=int(headers.get("Content-Length") or 0),
+            content_type=headers.get("Content-Type", "application/octet-stream"),
+            content_sha1=headers.get("X-Bz-Content-Sha1"),
+            file_info=_parse_file_info(headers),
+            headers=dict(headers),
+        )
+
+
 @dataclass
 class DownloadedFile:
     content: bytes
@@ -748,12 +782,6 @@ class DownloadedFile:
 
     @classmethod
     def from_response(cls, response: Response) -> DownloadedFile:
-        file_info: dict[str, str] = {}
-        for k, v in response.headers.items():
-            kl = k.lower()
-            if kl.startswith("x-bz-info-"):
-                file_info[k[len("X-Bz-Info-") :]] = unquote(v)
-
         return DownloadedFile(
             content=response.content,  # type: ignore[reportArgumentType]
             file_id=response.headers["X-Bz-File-Id"],
@@ -761,9 +789,38 @@ class DownloadedFile:
             content_length=int(response.headers["Content-Length"]),
             content_type=response.headers["Content-Type"],
             content_sha1=response.headers.get("X-Bz-Content-Sha1"),
-            file_info=file_info,
+            file_info=_parse_file_info(response.headers),
             headers=dict(response.headers),
         )
+
+
+@dataclass
+class StreamedFile:
+    path: Path
+    file_id: str
+    file_name: str
+    content_length: int
+    content_type: str
+    content_sha1: str | None = None
+    file_info: dict[str, str] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_headers(cls, headers: Any, path: Path, written: int) -> StreamedFile:
+        return cls(
+            path=path,
+            file_id=headers.get("X-Bz-File-Id", ""),
+            file_name=unquote(headers.get("X-Bz-File-Name", "")),
+            content_length=int(headers.get("Content-Length") or written),
+            content_type=headers.get("Content-Type", "application/octet-stream"),
+            content_sha1=headers.get("X-Bz-Content-Sha1"),
+            file_info=_parse_file_info(headers),
+            headers=dict(headers),
+        )
+
+    @property
+    def is_whole_file(self) -> bool:
+        return "Content-Range" not in self.headers and "content-range" not in self.headers
 
 
 @dataclass
