@@ -12,6 +12,7 @@ from niquests import AsyncSession
 
 from b2py.enums import BucketType
 from b2py.exceptions import (
+    TRANSPORT_ERRORS,
     B2ClientError,
     B2Error,
     error_from_async_response,
@@ -106,6 +107,15 @@ def _download_params(
     return {key: value for key, value in params.items() if value is not None}
 
 
+def _upload_data(data: bytes | None, file_path: Path | None) -> bytes:
+    if data is not None:
+        return data
+    if file_path is None:
+        msg = "upload_file requires either data= or file_path="
+        raise B2ClientError(msg)
+    return file_path.read_bytes()
+
+
 async def _write_stream_to_path(resp: Any, destination: Path, chunk_size: int) -> int:
     written = 0
     try:
@@ -180,14 +190,15 @@ class B2Client:
     async def ensure_authorized(self) -> AuthorizeAccountResponse:
         return await self.auth.ensure(self.session)
 
-    async def _reauthorize(self) -> None:
-        """Discard the cached auth and fetch a fresh token."""
+    async def _reauthorize(self, stale_token: str) -> None:
+        """Discard the cached auth if it is still ``stale_token`` and fetch a fresh one."""
         logger.info("B2 auth token rejected; re-authorizing")
-        await self.auth.clear()
+        await self.auth.clear_if_token(stale_token)
         await self.auth.ensure(self.session)
 
-    def _backoff_delay(self, attempt: int, retry_after: float | None) -> float:
-        """Retry-After if the server sent one, else exponential backoff from the base."""
+    def backoff_delay(self, attempt: int, retry_after: float | None) -> float:
+        """How long to wait before retry number ``attempt`` (counting from zero): the server's Retry-After if it
+        sent one, else exponential backoff from ``backoff_base``, either way capped at ``backoff_max``."""
         if retry_after is not None:
             return min(retry_after, self.backoff_max)
         return min(self.backoff_base * (2**attempt), self.backoff_max)
@@ -210,20 +221,40 @@ class B2Client:
 
         while True:
             send_headers = dict(headers or {})
+            token: str | None = None
             if auth:
-                await self.ensure_authorized()
-                send_headers["Authorization"] = self.auth.token
+                # The token comes from the authorization ``ensure`` returned, so it is the one this
+                # request actually carried even if another task clears the cache meanwhile.
+                token = (await self.ensure_authorized()).authorization_token
+                send_headers["Authorization"] = token
 
             clean_params = {k: v for k, v in (params or {}).items() if v is not None}
-            resp = await self.session.request(
-                method,
-                url,
-                params=clean_params or None,
-                json=json,
-                data=data,
-                headers=send_headers,
-                stream=stream,
-            )
+            try:
+                resp = await self.session.request(
+                    method,
+                    url,
+                    params=clean_params or None,
+                    json=json,
+                    data=data,
+                    headers=send_headers,
+                    stream=stream,
+                )
+            except TRANSPORT_ERRORS as exc:
+                if not (retry and attempt < self.max_retries):
+                    raise
+                delay = self.backoff_delay(attempt, None)
+                logger.warning(
+                    "B2 %s %s failed in transport (%s); retrying in %.1fs (attempt %d/%d)",
+                    method,
+                    url,
+                    type(exc).__name__,
+                    delay,
+                    attempt + 1,
+                    self.max_retries,
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
 
             if is_success(resp.status_code):
                 return resp
@@ -232,14 +263,14 @@ class B2Client:
             if stream:
                 await resp.close()
 
-            if auth and not reauthorized and error.is_auth_expired:
+            if token is not None and not reauthorized and error.is_auth_expired:
                 # A replay after re-authorizing is not a retry; it does not consume the budget.
                 reauthorized = True
-                await self._reauthorize()
+                await self._reauthorize(token)
                 continue
 
             if retry and attempt < self.max_retries and error.is_retryable:
-                delay = self._backoff_delay(attempt, error.retry_after)
+                delay = self.backoff_delay(attempt, error.retry_after)
                 logger.warning(
                     "B2 %s %s failed with %s %s; retrying in %.1fs (attempt %d/%d)",
                     method,
@@ -539,13 +570,7 @@ class B2Client:
         sse_c_key_b64: str | None = None,
         sse_c_key_md5_b64: str | None = None,
     ) -> FileVersion:
-        if data is None and file_path is None:
-            msg = "upload_file requires either data= or file_path="
-            raise B2ClientError(msg)
-        if data is None and file_path is not None:
-            data = file_path.read_bytes()
-
-        assert data is not None
+        data = _upload_data(data, file_path)
 
         if content_type is None:
             content_type = _guess_mimetype(file_name)
@@ -606,38 +631,14 @@ class B2Client:
         max_attempts: int = 5,
         **kwargs: Any,
     ) -> FileVersion:
-        if data is None and file_path is None:
-            msg = "upload_file_with_retry requires either data= or file_path="
-            raise B2ClientError(msg)
-        if data is None and file_path is not None:
-            data = file_path.read_bytes()
+        """Upload with the B2 retry rules applied: fetch an upload URL, and on a retryable failure back off
+        (honouring Retry-After) and try again, replacing the URL when the failure says it is spent."""
+        pool = self.upload_url_pool(bucket_id)
+        return await pool.upload_file(file_name, data=data, file_path=file_path, max_attempts=max_attempts, **kwargs)
 
-        upload_url: UploadUrl | None = None
-        for attempt in range(max_attempts):
-            if upload_url is None:
-                upload_url = await self.get_upload_url(bucket_id)
-            try:
-                return await self.upload_file(upload_url, file_name, data=data, **kwargs)
-            except B2Error as exc:
-                if attempt == max_attempts - 1 or not exc.is_upload_retryable:
-                    raise
-                logger.warning(
-                    "B2 upload of %s failed with %s %s; fetching a new upload URL (attempt %d/%d)",
-                    file_name,
-                    exc.status,
-                    exc.code,
-                    attempt + 1,
-                    max_attempts,
-                )
-            except (OSError, ConnectionError):
-                if attempt == max_attempts - 1:
-                    raise
-                logger.warning("B2 upload of %s failed in transport; retrying", file_name)
-            upload_url = None
-            await asyncio.sleep(self._backoff_delay(attempt, None))
-
-        msg = "unreachable: upload retry loop exited without returning"
-        raise B2ClientError(msg)
+    def upload_url_pool(self, bucket_id: str) -> UploadUrlPool:
+        """A pool of upload URLs for ``bucket_id``; see :class:`UploadUrlPool`."""
+        return UploadUrlPool(self, bucket_id)
 
     async def delete_file_version(
         self, file_name: str, file_id: str, bypass_governance: bool = False
@@ -994,6 +995,9 @@ class B2Client:
         max_attempts: int = 5,
         **kwargs: Any,
     ) -> Part:
+        """Upload one part with the B2 retry rules applied; see ``upload_file_with_retry``."""
+        kwargs.setdefault("content_sha1", sha1(data).hexdigest())
+        max_attempts = max(max_attempts, 1)
         upload_part_url: UploadPartUrl | None = None
         for attempt in range(max_attempts):
             if upload_part_url is None:
@@ -1003,20 +1007,26 @@ class B2Client:
             except B2Error as exc:
                 if attempt == max_attempts - 1 or not exc.is_upload_retryable:
                     raise
+                if exc.requires_new_upload_url:
+                    upload_part_url = None
                 logger.warning(
-                    "B2 upload of part %d failed with %s %s; fetching a new upload part URL (attempt %d/%d)",
+                    "B2 upload of part %d failed with %s %s; retrying%s (attempt %d/%d)",
                     part_number,
                     exc.status,
                     exc.code,
+                    " with a new upload part URL" if upload_part_url is None else "",
                     attempt + 1,
                     max_attempts,
                 )
-            except (OSError, ConnectionError):
+                # An expired upload token is not a sign of server stress, so a fresh URL is fetched right away.
+                if not exc.is_auth_expired:
+                    await asyncio.sleep(self.backoff_delay(attempt, exc.retry_after))
+            except TRANSPORT_ERRORS:
                 if attempt == max_attempts - 1:
                     raise
                 logger.warning("B2 upload of part %d failed in transport; retrying", part_number)
-            upload_part_url = None
-            await asyncio.sleep(self._backoff_delay(attempt, None))
+                upload_part_url = None
+                await asyncio.sleep(self.backoff_delay(attempt, None))
 
         msg = "unreachable: upload part retry loop exited without returning"
         raise B2ClientError(msg)
@@ -1185,3 +1195,106 @@ class B2Client:
             body["bypassGovernance"] = True
         url = self._api_url("b2_update_file_retention")
         return await self._post_json(url, body)
+
+
+class UploadUrlPool:
+    """Upload URLs for one bucket, shared between concurrent uploads.
+
+    B2 hands out upload URLs that only one upload may use at a time, so a concurrent uploader needs one per
+    in-flight upload. The pool grows on demand: an upload checks a URL out (fetching a fresh one when none is
+    idle), returns it on success, and applies the B2 upload rules on failure -- the URL is discarded when its
+    token expired, the request timed out, the server answered 5xx or the connection broke, and kept through
+    a 429.
+    """
+
+    def __init__(self, client: B2Client, bucket_id: str) -> None:
+        self.client = client
+        self.bucket_id = bucket_id
+        self._idle: list[UploadUrl] = []
+
+    def __repr__(self) -> str:
+        return f"UploadUrlPool(bucket_id={self.bucket_id!r}, idle={self.idle_len})"
+
+    @property
+    def idle_len(self) -> int:
+        """How many upload URLs are idle right now."""
+        return len(self._idle)
+
+    async def reserve(self, count: int) -> None:
+        """Fetch upload URLs until at least ``count`` are idle, so that the first ``count`` concurrent uploads
+        start without a round trip each and a bucket or credential problem surfaces here rather than once
+        per file."""
+        missing = max(count - self.idle_len, 0)
+        fetched = await asyncio.gather(*(self.client.get_upload_url(self.bucket_id) for _ in range(missing)))
+        self._idle.extend(fetched)
+
+    def _checkout(self) -> UploadUrl | None:
+        return self._idle.pop() if self._idle else None
+
+    def _checkin(self, upload_url: UploadUrl) -> None:
+        self._idle.append(upload_url)
+
+    async def _acquire(self) -> tuple[UploadUrl, bool]:
+        """An upload URL and whether it came from the idle pool (as opposed to being freshly fetched)."""
+        upload_url = self._checkout()
+        if upload_url is not None:
+            return upload_url, True
+        return await self.client.get_upload_url(self.bucket_id), False
+
+    async def upload_file(
+        self,
+        file_name: str | Path,
+        data: bytes | None = None,
+        file_path: Path | None = None,
+        max_attempts: int = 5,
+        **kwargs: Any,
+    ) -> FileVersion:
+        """Upload a file with the B2 retry rules applied, using a pooled upload URL. The bytes are read and
+        hashed once and shared across attempts. After ``max_attempts`` failed uploads the last error is
+        raised; a failure that is not retryable is raised at once. An idle URL whose token has expired since
+        it was pooled (they last 24 hours) is simply dropped and does not count as an attempt."""
+        data = _upload_data(data, file_path)
+        kwargs.setdefault("content_sha1", sha1(data).hexdigest())
+
+        max_attempts = max(max_attempts, 1)
+        attempt = 0
+        # A URL this upload failed on but may still use (a 429); it is held here rather than returned to the
+        # pool so the backoff applies to it.
+        held: UploadUrl | None = None
+        while attempt < max_attempts:
+            upload_url, from_pool = (held, False) if held is not None else await self._acquire()
+            held = None
+            try:
+                file = await self.client.upload_file(upload_url, file_name, data=data, **kwargs)
+            except B2Error as exc:
+                if from_pool and exc.is_auth_expired:
+                    continue
+                attempt += 1
+                if attempt == max_attempts or not exc.is_upload_retryable:
+                    raise
+                if not exc.requires_new_upload_url:
+                    held = upload_url
+                logger.warning(
+                    "B2 upload of %s failed with %s %s; retrying%s (attempt %d/%d)",
+                    file_name,
+                    exc.status,
+                    exc.code,
+                    " with a new upload URL" if held is None else "",
+                    attempt,
+                    max_attempts,
+                )
+                # An expired upload token is not a sign of server stress, so a fresh URL is fetched right away.
+                if not exc.is_auth_expired:
+                    await asyncio.sleep(self.client.backoff_delay(attempt - 1, exc.retry_after))
+            except TRANSPORT_ERRORS:
+                attempt += 1
+                if attempt == max_attempts:
+                    raise
+                logger.warning("B2 upload of %s failed in transport; retrying with a new upload URL", file_name)
+                await asyncio.sleep(self.client.backoff_delay(attempt - 1, None))
+            else:
+                self._checkin(upload_url)
+                return file
+
+        msg = "unreachable: upload retry loop exited without returning"
+        raise B2ClientError(msg)

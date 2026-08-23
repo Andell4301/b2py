@@ -125,3 +125,12 @@ class B2Auth:
     async def clear(self) -> None:
         async with self._lock:
             self._auth = None
+
+    async def clear_if_token(self, token: str) -> bool:
+        """Drop cached auth only if token is still the cached one. If several in-flight requests
+        are rejected with an expired token, only the first to come back re-authorizes."""
+        async with self._lock:
+            if self._auth is not None and self._auth.authorization_token == token:
+                self._auth = None
+                return True
+            return False

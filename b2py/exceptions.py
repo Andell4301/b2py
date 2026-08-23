@@ -5,26 +5,28 @@ from email.utils import parsedate_to_datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
+from niquests import exceptions as niquests_exceptions
+
 if TYPE_CHECKING:
     from niquests import Response
 
 AUTH_RETRY_CODES = frozenset({"bad_auth_token", "expired_auth_token"})
 
-RETRYABLE_STATUSES = frozenset({
-    HTTPStatus.REQUEST_TIMEOUT,
-    HTTPStatus.TOO_MANY_REQUESTS,
-    HTTPStatus.SERVICE_UNAVAILABLE,
-})
+TRANSPORT_ERRORS = (
+    niquests_exceptions.ConnectionError,
+    niquests_exceptions.Timeout,
+    niquests_exceptions.ChunkedEncodingError,
+)
 
-UPLOAD_RETRYABLE_STATUSES = frozenset({
-    HTTPStatus.UNAUTHORIZED,
-    HTTPStatus.REQUEST_TIMEOUT,
-    HTTPStatus.TOO_MANY_REQUESTS,
-    HTTPStatus.INTERNAL_SERVER_ERROR,
-    HTTPStatus.BAD_GATEWAY,
-    HTTPStatus.SERVICE_UNAVAILABLE,
-    HTTPStatus.GATEWAY_TIMEOUT,
-})
+
+def is_transport_error(exc: BaseException) -> bool:
+    """A transport-level failure worth another attempt: the connection never opened, timed out, or broke
+    while the request was being sent or the response body read."""
+    return isinstance(exc, TRANSPORT_ERRORS)
+
+
+def _is_server_error(status: int) -> bool:
+    return HTTPStatus.INTERNAL_SERVER_ERROR <= status < HTTPStatus.INTERNAL_SERVER_ERROR + 100
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -57,15 +59,29 @@ class B2Error(Exception):
 
     @property
     def is_auth_expired(self) -> bool:
+        """The remedy is a fresh token: b2_authorize_account for an API call, a new upload URL for an upload."""
         return self.code in AUTH_RETRY_CODES
 
     @property
     def is_retryable(self) -> bool:
-        return self.status in RETRYABLE_STATUSES
+        """The B2 integration checklist asks clients to back off and retry on 429 (honouring Retry-After)
+        and on every 5xx; a 408 is the server giving up on a slow request and is retried the same way."""
+        return self.status in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS) or _is_server_error(
+            self.status
+        )
 
     @property
     def is_upload_retryable(self) -> bool:
-        return self.status in UPLOAD_RETRYABLE_STATUSES
+        """Uploads retry everything ``is_retryable`` does, plus a 401, which for an upload URL means its token
+        expired."""
+        return self.status == HTTPStatus.UNAUTHORIZED or self.is_retryable
+
+    @property
+    def requires_new_upload_url(self) -> bool:
+        """Per the B2 upload rules, a 401, a 408, or any 5xx means the upload URL is spent and the retry needs a
+        new one from b2_get_upload_url. A 429 is the one retryable failure that leaves the URL usable: the client
+        only has to wait."""
+        return self.is_upload_retryable and self.status != HTTPStatus.TOO_MANY_REQUESTS
 
 
 class BadRequestError(B2Error):
