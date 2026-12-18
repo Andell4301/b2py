@@ -75,6 +75,10 @@ class CORSRuleOperation(UnknownStrEnum):
     DOWNLOAD_FILE_BY_ID = "b2_download_file_by_id"
     UPLOAD_FILE = "b2_upload_file"
     UPLOAD_PART = "b2_upload_part"
+    S3_DELETE = "s3_delete"
+    S3_GET = "s3_get"
+    S3_HEAD = "s3_head"
+    S3_PUT = "s3_put"
 
 
 class FileAction(UnknownStrEnum):

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from niquests import AsyncSession
 
-from b2py.constants import DEFAULT_API_VERSION
+from b2py.constants import DEFAULT_API_VERSION, USER_AGENT
 from b2py.exceptions import B2NotYetAuthorizedError, from_response
 from b2py.models import AuthorizeAccountResponse
 
@@ -97,7 +97,7 @@ class B2Auth:
         logger.info("Authorizing B2 account (key id %s...)", self.key_id[:4])
 
         own_session = session is None
-        client = session or AsyncSession()
+        client = session or AsyncSession(headers={"User-Agent": USER_AGENT})
         try:
             resp = await client.get(authorize_url(self.api_version), headers=headers, timeout=300.0)
         finally:

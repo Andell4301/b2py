@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
+from urllib.parse import unquote_plus
 
 from b2py.enums import (
     BucketType,
@@ -15,6 +15,7 @@ from b2py.enums import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from niquests import Response
@@ -525,12 +526,12 @@ class FileVersion:
             account_id=data["accountId"],
             action=FileAction.from_str(data["action"]),
             bucket_id=data["bucketId"],
-            content_length=int(data["contentLength"]),
+            content_length=int(data["contentLength"]) if data["contentLength"] is not None else 0,
             content_sha1=data.get("contentSha1"),
             content_md5=data.get("contentMd5"),
             content_type=data.get("contentType"),
             file_id=data.get("fileId"),
-            file_info=data.get("fileInfo", {}),
+            file_info=data.get("fileInfo") or {},
             file_name=data["fileName"],
             file_retention=file_retention,
             legal_hold=legal_hold,
@@ -544,7 +545,7 @@ class FileVersion:
 class FileListResponse:
     files: list[FileVersion] = field(default_factory=list)
     next_file_name: str | None = None  # both list_file_names and list_file_versions
-    next_file_id: str | None = None  # only for list_file_versions endpoint
+    next_file_id: str | None = None  # list_file_versions and list_unfinished_large_files
 
     @classmethod
     def from_dict(cls, data: dict) -> FileListResponse:
@@ -647,45 +648,37 @@ class BucketEventNotificationRule:
 
     @classmethod
     def from_dict(cls, data: dict) -> BucketEventNotificationRule:
-        target_configuration = BucketEventNotificationTargetConfiguration.from_dict(data["targetConfiguration"])
+        target = data["targetConfiguration"]
         return cls(
             name=data["name"],
             event_types=data["eventTypes"],
             object_name_prefix=data["objectNamePrefix"],
             is_enabled=data["isEnabled"],
-            target_configuration=target_configuration,
+            target_configuration=BucketEventNotificationTargetConfiguration.from_dict(target),
             is_suspended=data.get("isSuspended"),
             suspension_reason=data.get("suspensionReason"),
-            max_events_per_batch=data.get("maxEventsPerBatch"),
+            max_events_per_batch=target.get("maxEventsPerBatch", data.get("maxEventsPerBatch")),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "name": self.name,
-            "eventTypes": self.event_types,
-            "objectNamePrefix": self.object_name_prefix,
-            "isEnabled": self.is_enabled,
-            "targetConfiguration": self.target_configuration.to_dict(),
-        }
+        out = self.to_request_dict()
         if self.is_suspended is not None:
             out["isSuspended"] = self.is_suspended
         if self.suspension_reason is not None:
             out["suspensionReason"] = self.suspension_reason
-        if self.max_events_per_batch is not None:
-            out["maxEventsPerBatch"] = self.max_events_per_batch
         return out
 
     def to_request_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+        target = self.target_configuration.to_dict()
+        if self.max_events_per_batch is not None:
+            target["maxEventsPerBatch"] = self.max_events_per_batch
+        return {
             "name": self.name,
             "eventTypes": self.event_types,
             "objectNamePrefix": self.object_name_prefix,
             "isEnabled": self.is_enabled,
-            "targetConfiguration": self.target_configuration.to_dict(),
+            "targetConfiguration": target,
         }
-        if self.max_events_per_batch is not None:
-            out["maxEventsPerBatch"] = self.max_events_per_batch
-        return out
 
 
 @dataclass
@@ -737,12 +730,22 @@ class DownloadAuthorization:
         )
 
 
-def _parse_file_info(headers: Any) -> dict[str, str]:
-    file_info: dict[str, str] = {}
-    for k, v in headers.items():
-        if k.lower().startswith("x-bz-info-"):
-            file_info[k[len("X-Bz-Info-") :]] = unquote(v)
-    return file_info
+def _parse_file_headers(headers: Mapping[str, str], body_length: int = 0) -> dict[str, Any]:
+    # B2 encodes spaces as "+" and literal plus signs as "%2B" in these headers.
+    fields = {key.lower(): value for key, value in headers.items()}
+    return {
+        "file_id": fields.get("x-bz-file-id", ""),
+        "file_name": unquote_plus(fields.get("x-bz-file-name", "")),
+        "content_length": int(fields.get("content-length") or body_length),
+        "content_type": fields.get("content-type", "application/octet-stream"),
+        "content_sha1": fields.get("x-bz-content-sha1"),
+        "file_info": {
+            key[len("X-Bz-Info-") :]: unquote_plus(value)
+            for key, value in headers.items()
+            if key.lower().startswith("x-bz-info-")
+        },
+        "headers": dict(headers),
+    }
 
 
 @dataclass
@@ -757,16 +760,7 @@ class FileHeaders:
 
     @classmethod
     def from_response(cls, response: Response) -> FileHeaders:
-        headers = response.headers
-        return cls(
-            file_id=headers.get("X-Bz-File-Id", ""),
-            file_name=unquote(headers.get("X-Bz-File-Name", "")),
-            content_length=int(headers.get("Content-Length") or 0),
-            content_type=headers.get("Content-Type", "application/octet-stream"),
-            content_sha1=headers.get("X-Bz-Content-Sha1"),
-            file_info=_parse_file_info(headers),
-            headers=dict(headers),
-        )
+        return cls(**_parse_file_headers(response.headers))
 
 
 @dataclass
@@ -782,16 +776,8 @@ class DownloadedFile:
 
     @classmethod
     def from_response(cls, response: Response) -> DownloadedFile:
-        return DownloadedFile(
-            content=response.content,  # type: ignore[reportArgumentType]
-            file_id=response.headers["X-Bz-File-Id"],
-            file_name=unquote(response.headers["X-Bz-File-Name"]),
-            content_length=int(response.headers["Content-Length"]),
-            content_type=response.headers["Content-Type"],
-            content_sha1=response.headers.get("X-Bz-Content-Sha1"),
-            file_info=_parse_file_info(response.headers),
-            headers=dict(response.headers),
-        )
+        content = response.content or b""
+        return cls(content=content, **_parse_file_headers(response.headers, len(content)))
 
 
 @dataclass
@@ -806,21 +792,12 @@ class StreamedFile:
     headers: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def from_headers(cls, headers: Any, path: Path, written: int) -> StreamedFile:
-        return cls(
-            path=path,
-            file_id=headers.get("X-Bz-File-Id", ""),
-            file_name=unquote(headers.get("X-Bz-File-Name", "")),
-            content_length=int(headers.get("Content-Length") or written),
-            content_type=headers.get("Content-Type", "application/octet-stream"),
-            content_sha1=headers.get("X-Bz-Content-Sha1"),
-            file_info=_parse_file_info(headers),
-            headers=dict(headers),
-        )
+    def from_headers(cls, headers: Mapping[str, str], path: Path, written: int) -> StreamedFile:
+        return cls(path=path, **_parse_file_headers(headers, written))
 
     @property
     def is_whole_file(self) -> bool:
-        return "Content-Range" not in self.headers and "content-range" not in self.headers
+        return all(key.lower() != "content-range" for key in self.headers)
 
 
 @dataclass

@@ -4,12 +4,14 @@ import asyncio
 import logging
 import mimetypes
 from hashlib import sha1
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self
 from urllib.parse import quote
 
 from niquests import AsyncSession
 
+from b2py.constants import USER_AGENT
 from b2py.enums import BucketType
 from b2py.exceptions import (
     TRANSPORT_ERRORS,
@@ -77,13 +79,14 @@ def _request_dict(value: Any) -> dict[str, Any]:
     return value.to_dict()
 
 
-def _file_info_headers(file_info: dict[str, str] | None) -> dict[str, str]:
-    if not file_info:
-        return {}
-    out: dict[str, str] = {}
-    for k, v in file_info.items():
-        out[f"X-Bz-Info-{k}"] = quote(str(v), safe="")
-    return out
+def _response_object(data: Any) -> dict[str, Any]:
+    # The copy and notification endpoints also show a single result wrapped in an array.
+    if isinstance(data, list) and len(data) == 1:
+        data = data[0]
+    if not isinstance(data, dict):
+        msg = "Expected a single B2 response object"
+        raise B2ClientError(msg)
+    return data
 
 
 def _download_params(
@@ -144,7 +147,7 @@ class B2Client:
         self._external_session = session is not None
         self._session = session
         self._timeout = timeout
-        self._user_agent = "b2py"
+        self._user_agent = USER_AGENT
         self.max_retries = max_retries
         self.backoff_base = backoff_base
         self.backoff_max = backoff_max
@@ -178,23 +181,11 @@ class B2Client:
             self._external_session = False
         return self._session
 
-    def _api_url(self, endpoint: str) -> str:
-        return f"{self.auth.api_url}/b2api/{self.api_version}/{endpoint}"
-
-    def _download_url(self, endpoint: str) -> str:
-        return f"{self.auth.download_url}/b2api/{self.api_version}/{endpoint}"
-
     async def authorize_account(self) -> AuthorizeAccountResponse:
         return await self.auth.authorize(self.session)
 
     async def ensure_authorized(self) -> AuthorizeAccountResponse:
         return await self.auth.ensure(self.session)
-
-    async def _reauthorize(self, stale_token: str) -> None:
-        """Discard the cached auth if it is still ``stale_token`` and fetch a fresh one."""
-        logger.info("B2 auth token rejected; re-authorizing")
-        await self.auth.clear_if_token(stale_token)
-        await self.auth.ensure(self.session)
 
     def backoff_delay(self, attempt: int, retry_after: float | None) -> float:
         """How long to wait before retry number ``attempt`` (counting from zero): the server's Retry-After if it
@@ -206,27 +197,35 @@ class B2Client:
     async def _send(
         self,
         method: str,
-        url: str,
+        path: str,
         *,
+        target: Literal["api", "download", "upload"] = "api",
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
         stream: bool = False,
-        auth: bool = True,
-        retry: bool = True,
     ) -> Any:
+        retry = target != "upload"
         attempt = 0
         reauthorized = False
 
         while True:
             send_headers = dict(headers or {})
             token: str | None = None
-            if auth:
-                # The token comes from the authorization ``ensure`` returned, so it is the one this
-                # request actually carried even if another task clears the cache meanwhile.
-                token = (await self.ensure_authorized()).authorization_token
-                send_headers["Authorization"] = token
+            url = path
+            if target != "upload":
+                # Resolve the URL and token together in case reauthorization changes the server.
+                authorization = await self.ensure_authorized()
+                storage = authorization.api_info.storage_api
+                url = (
+                    f"{storage.api_url}/b2api/{self.api_version}/{path}"
+                    if target == "api"
+                    else f"{storage.download_url}{path}"
+                )
+                if "Authorization" not in send_headers:
+                    token = authorization.authorization_token
+                    send_headers["Authorization"] = token
 
             clean_params = {k: v for k, v in (params or {}).items() if v is not None}
             try:
@@ -263,10 +262,13 @@ class B2Client:
             if stream:
                 await resp.close()
 
-            if token is not None and not reauthorized and error.is_auth_expired:
+            # HEAD has no JSON body to distinguish an expired token from a permission failure.
+            head_unauthorized = method == "HEAD" and error.status == HTTPStatus.UNAUTHORIZED and not error.raw
+            if token is not None and not reauthorized and (error.is_auth_expired or head_unauthorized):
                 # A replay after re-authorizing is not a retry; it does not consume the budget.
                 reauthorized = True
-                await self._reauthorize(token)
+                logger.info("B2 auth token rejected; re-authorizing")
+                await self.auth.clear_if_token(token)
                 continue
 
             if retry and attempt < self.max_retries and error.is_retryable:
@@ -287,13 +289,13 @@ class B2Client:
 
             raise error
 
-    async def _post_json(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
-        resp = await self._send("POST", url, json=body)
-        return resp.json()
+    async def _post_json(self, endpoint: str, body: dict[str, Any]) -> dict[str, Any]:
+        resp = await self._send("POST", endpoint, json=body)
+        return _response_object(resp.json())
 
-    async def _get_json(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
-        resp = await self._send("GET", url, params=params)
-        return resp.json()
+    async def _get_json(self, endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
+        resp = await self._send("GET", endpoint, params=params)
+        return _response_object(resp.json())
 
     async def list_buckets(
         self, bucket_id: str | None = None, bucket_name: str | None = None, bucket_types: list[str] | None = None
@@ -306,15 +308,13 @@ class B2Client:
             body["bucketName"] = bucket_name
         if bucket_types:
             body["bucketTypes"] = bucket_types
-        url = self._api_url("b2_list_buckets")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_list_buckets", body)
         return [Bucket.from_dict(b) for b in data.get("buckets", [])]
 
     async def delete_bucket(self, bucket_id: str) -> Bucket:
         await self.ensure_authorized()
         body = {"accountId": self.account_id, "bucketId": bucket_id}
-        url = self._api_url("b2_delete_bucket")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_delete_bucket", body)
         return Bucket.from_dict(data)
 
     async def create_bucket(
@@ -344,8 +344,7 @@ class B2Client:
         if replication_configuration is not None:
             body["replicationConfiguration"] = _request_dict(replication_configuration)
 
-        url = self._api_url("b2_create_bucket")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_create_bucket", body)
         return Bucket.from_dict(data)
 
     async def update_bucket(
@@ -382,8 +381,7 @@ class B2Client:
         if if_revision_is is not None:
             body["ifRevisionIs"] = if_revision_is
 
-        url = self._api_url("b2_update_bucket")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_update_bucket", body)
         return Bucket.from_dict(data)
 
     async def list_file_names(
@@ -394,7 +392,6 @@ class B2Client:
         prefix: str | None = None,
         delimiter: str | None = None,
     ) -> FileListResponse:
-        await self.ensure_authorized()
         params: dict[str, str | int] = {"bucketId": bucket_id, "maxFileCount": max_file_count}
         if start_file_name is not None:
             params["startFileName"] = start_file_name
@@ -402,8 +399,7 @@ class B2Client:
             params["prefix"] = prefix
         if delimiter is not None:
             params["delimiter"] = delimiter
-        url = self._api_url("b2_list_file_names")
-        data = await self._get_json(url, params)
+        data = await self._get_json("b2_list_file_names", params)
         return FileListResponse.from_dict(data)
 
     async def iter_file_names(
@@ -429,7 +425,6 @@ class B2Client:
         prefix: str | None = None,
         delimiter: str | None = None,
     ) -> FileListResponse:
-        await self.ensure_authorized()
         params: dict[str, str | int] = {"bucketId": bucket_id, "maxFileCount": max_file_count}
         if start_file_name is not None:
             params["startFileName"] = start_file_name
@@ -439,8 +434,7 @@ class B2Client:
             params["prefix"] = prefix
         if delimiter is not None:
             params["delimiter"] = delimiter
-        url = self._api_url("b2_list_file_versions")
-        data = await self._get_json(url, params)
+        data = await self._get_json("b2_list_file_versions", params)
         return FileListResponse.from_dict(data)
 
     async def iter_file_versions(
@@ -469,23 +463,19 @@ class B2Client:
             start_id = page.next_file_id
 
     async def get_file_info(self, file_id: str) -> FileVersion:
-        await self.ensure_authorized()
-        url = self._api_url("b2_get_file_info")
-        data = await self._get_json(url, {"fileId": file_id})
+        data = await self._get_json("b2_get_file_info", {"fileId": file_id})
         return FileVersion.from_dict(data)
 
     async def list_keys(
         self, max_key_count: int | None = None, start_application_key_id: str | None = None
     ) -> ApplicationKeyListResponse:
-
         await self.ensure_authorized()
         params: dict[str, str | int] = {"accountId": self.account_id}
         if max_key_count is not None:
             params["maxKeyCount"] = max_key_count
         if start_application_key_id is not None:
             params["startApplicationKeyId"] = start_application_key_id
-        url = self._api_url("b2_list_keys")
-        data = await self._get_json(url, params)
+        data = await self._get_json("b2_list_keys", params)
         return ApplicationKeyListResponse.from_dict(data)
 
     async def iter_keys(self, page_size: int = 100) -> AsyncIterator[ApplicationKey]:
@@ -514,36 +504,27 @@ class B2Client:
             body["bucketIds"] = bucket_ids
         if name_prefix is not None:
             body["namePrefix"] = name_prefix
-        url = self._api_url("b2_create_key")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_create_key", body)
         return ApplicationKey.from_dict(data)
 
     async def delete_key(self, application_key_id: str) -> ApplicationKey:
-        await self.ensure_authorized()
         body = {"applicationKeyId": application_key_id}
-        url = self._api_url("b2_delete_key")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_delete_key", body)
         return ApplicationKey.from_dict(data)
 
     async def get_bucket_notification_rules(self, bucket_id: str) -> list[BucketEventNotificationRule]:
-        await self.ensure_authorized()
-        url = self._api_url("b2_get_bucket_notification_rules")
-        data = await self._get_json(url, {"bucketId": bucket_id})
+        data = await self._get_json("b2_get_bucket_notification_rules", {"bucketId": bucket_id})
         return [BucketEventNotificationRule.from_dict(r) for r in data.get("eventNotificationRules") or []]
 
     async def set_bucket_notification_rules(
         self, bucket_id: str, rules: list[BucketEventNotificationRule | dict[str, Any]]
     ) -> list[BucketEventNotificationRule]:
-        await self.ensure_authorized()
         body = {"bucketId": bucket_id, "eventNotificationRules": [_request_dict(r) for r in rules]}
-        url = self._api_url("b2_set_bucket_notification_rules")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_set_bucket_notification_rules", body)
         return [BucketEventNotificationRule.from_dict(r) for r in data.get("eventNotificationRules") or []]
 
     async def get_upload_url(self, bucket_id: str) -> UploadUrl:
-        await self.ensure_authorized()
-        url = self._api_url("b2_get_upload_url")
-        data = await self._get_json(url, {"bucketId": bucket_id})
+        data = await self._get_json("b2_get_upload_url", {"bucketId": bucket_id})
         return UploadUrl.from_dict(data)
 
     async def upload_file(
@@ -584,42 +565,31 @@ class B2Client:
             "Content-Length": str(len(data)),
             "X-Bz-Content-Sha1": content_sha1,
         }
-        if last_modified_millis is not None:
-            headers["X-Bz-Info-src_last_modified_millis"] = str(last_modified_millis)
-        if content_disposition is not None:
-            headers["X-Bz-Info-b2-content-disposition"] = quote(content_disposition, safe="")
-        if content_language is not None:
-            headers["X-Bz-Info-b2-content-language"] = quote(content_language, safe="")
-        if expires is not None:
-            headers["X-Bz-Info-b2-expires"] = quote(expires, safe="")
-        if cache_control is not None:
-            headers["X-Bz-Info-b2-cache-control"] = quote(cache_control, safe="")
-        if content_encoding is not None:
-            headers["X-Bz-Info-b2-content-encoding"] = quote(content_encoding, safe="")
-        if custom_upload_timestamp is not None:
-            headers["X-Bz-Custom-Upload-Timestamp"] = str(custom_upload_timestamp)
-        if legal_hold is not None:
-            headers["X-Bz-File-Legal-Hold"] = legal_hold
-        if retention_mode is not None:
-            headers["X-Bz-File-Retention-Mode"] = retention_mode
-        if retention_retain_until_timestamp is not None:
-            headers["X-Bz-File-Retention-Retain-Until-Timestamp"] = str(retention_retain_until_timestamp)
-        if server_side_encryption is not None:
-            headers["X-Bz-Server-Side-Encryption"] = server_side_encryption
-        if sse_c_algorithm is not None:
-            headers["X-Bz-Server-Side-Encryption-Customer-Algorithm"] = sse_c_algorithm
-        if sse_c_key_b64 is not None:
-            headers["X-Bz-Server-Side-Encryption-Customer-Key"] = sse_c_key_b64
-        if sse_c_key_md5_b64 is not None:
-            headers["X-Bz-Server-Side-Encryption-Customer-Key-Md5"] = sse_c_key_md5_b64
-        headers.update(_file_info_headers(file_info))
+        info: dict[str, str | int | None] = {
+            "src_last_modified_millis": last_modified_millis,
+            "b2-content-disposition": content_disposition,
+            "b2-content-language": content_language,
+            "b2-expires": expires,
+            "b2-cache-control": cache_control,
+            "b2-content-encoding": content_encoding,
+        }
+        info.update(file_info or {})
+        headers.update({f"X-Bz-Info-{k}": quote(str(v), safe="") for k, v in info.items() if v is not None})
 
-        # auth=False: the upload URL carries its own token. retry=False: the documented
-        # remedy for a failed upload is a *new* upload URL, not a replay against this
-        # one -- see upload_file_with_retry.
-        resp = await self._send(
-            "POST", upload_url.upload_url, data=data, headers=headers, auth=False, retry=False
-        )
+        options = {
+            "X-Bz-Custom-Upload-Timestamp": custom_upload_timestamp,
+            "X-Bz-File-Legal-Hold": legal_hold,
+            "X-Bz-File-Retention-Mode": retention_mode,
+            "X-Bz-File-Retention-Retain-Until-Timestamp": retention_retain_until_timestamp,
+            "X-Bz-Server-Side-Encryption": server_side_encryption,
+            "X-Bz-Server-Side-Encryption-Customer-Algorithm": sse_c_algorithm,
+            "X-Bz-Server-Side-Encryption-Customer-Key": sse_c_key_b64,
+            "X-Bz-Server-Side-Encryption-Customer-Key-Md5": sse_c_key_md5_b64,
+        }
+        headers.update({k: str(v) for k, v in options.items() if v is not None})
+
+        # Upload URLs carry their own token. upload_file_with_retry replaces spent URLs.
+        resp = await self._send("POST", upload_url.upload_url, data=data, headers=headers, target="upload")
         return FileVersion.from_dict(resp.json())
 
     async def upload_file_with_retry(
@@ -644,19 +614,15 @@ class B2Client:
     async def delete_file_version(
         self, file_name: str, file_id: str, bypass_governance: bool = False
     ) -> DeletedFileResponse:
-        await self.ensure_authorized()
         body: dict[str, Any] = {"fileName": file_name, "fileId": file_id}
         if bypass_governance:
             body["bypassGovernance"] = True
-        url = self._api_url("b2_delete_file_version")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_delete_file_version", body)
         return DeletedFileResponse.from_dict(data)
 
     async def hide_file(self, bucket_id: str, file_name: str) -> FileVersion:
-        await self.ensure_authorized()
         body = {"bucketId": bucket_id, "fileName": file_name}
-        url = self._api_url("b2_hide_file")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_hide_file", body)
         return FileVersion.from_dict(data)
 
     async def get_download_authorization(
@@ -671,7 +637,6 @@ class B2Client:
         b2_content_encoding: str | None = None,
         b2_content_type: str | None = None,
     ) -> DownloadAuthorization:
-        await self.ensure_authorized()
         body: dict[str, Any] = {
             "bucketId": bucket_id,
             "fileNamePrefix": file_name_prefix,
@@ -690,8 +655,7 @@ class B2Client:
         if b2_content_type is not None:
             body["b2ContentType"] = b2_content_type
 
-        url = self._api_url("b2_get_download_authorization")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_get_download_authorization", body)
         return DownloadAuthorization.from_dict(data)
 
     def _download_headers(
@@ -702,7 +666,7 @@ class B2Client:
         sse_c_key_b64: str | None = None,
         sse_c_key_md5_b64: str | None = None,
         download_auth_token: str | None = None,
-    ) -> tuple[dict[str, str], bool]:
+    ) -> dict[str, str]:
         headers: dict[str, str] = {}
         if download_auth_token is not None:
             headers["Authorization"] = download_auth_token
@@ -714,10 +678,10 @@ class B2Client:
             headers["X-Bz-Server-Side-Encryption-Customer-Key"] = sse_c_key_b64
         if sse_c_key_md5_b64 is not None:
             headers["X-Bz-Server-Side-Encryption-Customer-Key-Md5"] = sse_c_key_md5_b64
-        return headers, download_auth_token is None
+        return headers
 
-    def _by_name_url(self, bucket_name: str, file_name: str) -> str:
-        return f"{self.auth.download_url}/file/{quote(bucket_name, safe='')}/{quote(file_name, safe='/')}"
+    def _by_name_path(self, bucket_name: str, file_name: str) -> str:
+        return f"/file/{quote(bucket_name, safe='')}/{quote(file_name, safe='/')}"
 
     async def download_file_by_id(
         self,
@@ -733,7 +697,7 @@ class B2Client:
         b2_content_encoding: str | None = None,
         b2_content_type: str | None = None,
     ) -> DownloadedFile:
-        headers, use_auth = self._download_headers(
+        headers = self._download_headers(
             byte_range=byte_range,
             sse_c_algorithm=sse_c_algorithm,
             sse_c_key_b64=sse_c_key_b64,
@@ -748,9 +712,8 @@ class B2Client:
             b2_content_encoding=b2_content_encoding,
             b2_content_type=b2_content_type,
         )
-        await self.ensure_authorized()
-        url = self._download_url("b2_download_file_by_id")
-        resp = await self._send("GET", url, params=params, headers=headers, auth=use_auth)
+        path = f"/b2api/{self.api_version}/b2_download_file_by_id"
+        resp = await self._send("GET", path, target="download", params=params, headers=headers)
         return DownloadedFile.from_response(resp)
 
     async def download_file_by_name(
@@ -769,8 +732,7 @@ class B2Client:
         b2_content_encoding: str | None = None,
         b2_content_type: str | None = None,
     ) -> DownloadedFile:
-        await self.ensure_authorized()
-        headers, use_auth = self._download_headers(
+        headers = self._download_headers(
             byte_range=byte_range,
             download_auth_token=download_auth_token,
             sse_c_algorithm=sse_c_algorithm,
@@ -785,8 +747,8 @@ class B2Client:
             b2_content_encoding=b2_content_encoding,
             b2_content_type=b2_content_type,
         )
-        url = self._by_name_url(bucket_name, file_name)
-        resp = await self._send("GET", url, params=params, headers=headers, auth=use_auth)
+        path = self._by_name_path(bucket_name, file_name)
+        resp = await self._send("GET", path, target="download", params=params, headers=headers)
         return DownloadedFile.from_response(resp)
 
     async def head_file_by_id(
@@ -795,15 +757,32 @@ class B2Client:
         sse_c_algorithm: str | None = None,
         sse_c_key_b64: str | None = None,
         sse_c_key_md5_b64: str | None = None,
+        *,
+        byte_range: str | None = None,
+        b2_content_disposition: str | None = None,
+        b2_content_language: str | None = None,
+        b2_expires: str | None = None,
+        b2_cache_control: str | None = None,
+        b2_content_encoding: str | None = None,
+        b2_content_type: str | None = None,
     ) -> FileHeaders:
-        headers, use_auth = self._download_headers(
+        headers = self._download_headers(
+            byte_range=byte_range,
             sse_c_algorithm=sse_c_algorithm,
             sse_c_key_b64=sse_c_key_b64,
             sse_c_key_md5_b64=sse_c_key_md5_b64,
         )
-        await self.ensure_authorized()
-        url = self._download_url("b2_download_file_by_id")
-        resp = await self._send("HEAD", url, params={"fileId": file_id}, headers=headers, auth=use_auth)
+        params = _download_params(
+            file_id=file_id,
+            b2_content_disposition=b2_content_disposition,
+            b2_content_language=b2_content_language,
+            b2_expires=b2_expires,
+            b2_cache_control=b2_cache_control,
+            b2_content_encoding=b2_content_encoding,
+            b2_content_type=b2_content_type,
+        )
+        path = f"/b2api/{self.api_version}/b2_download_file_by_id"
+        resp = await self._send("HEAD", path, target="download", params=params, headers=headers)
         return FileHeaders.from_response(resp)
 
     async def head_file_by_name(
@@ -814,30 +793,44 @@ class B2Client:
         sse_c_algorithm: str | None = None,
         sse_c_key_b64: str | None = None,
         sse_c_key_md5_b64: str | None = None,
+        *,
+        byte_range: str | None = None,
+        b2_content_disposition: str | None = None,
+        b2_content_language: str | None = None,
+        b2_expires: str | None = None,
+        b2_cache_control: str | None = None,
+        b2_content_encoding: str | None = None,
+        b2_content_type: str | None = None,
     ) -> FileHeaders:
-        await self.ensure_authorized()
-        headers, use_auth = self._download_headers(
+        headers = self._download_headers(
+            byte_range=byte_range,
             download_auth_token=download_auth_token,
             sse_c_algorithm=sse_c_algorithm,
             sse_c_key_b64=sse_c_key_b64,
             sse_c_key_md5_b64=sse_c_key_md5_b64,
         )
-        url = self._by_name_url(bucket_name, file_name)
-        resp = await self._send("HEAD", url, headers=headers, auth=use_auth)
+        params = _download_params(
+            b2_content_disposition=b2_content_disposition,
+            b2_content_language=b2_content_language,
+            b2_expires=b2_expires,
+            b2_cache_control=b2_cache_control,
+            b2_content_encoding=b2_content_encoding,
+            b2_content_type=b2_content_type,
+        )
+        path = self._by_name_path(bucket_name, file_name)
+        resp = await self._send("HEAD", path, target="download", params=params, headers=headers)
         return FileHeaders.from_response(resp)
 
     async def _stream_to(
         self,
-        url: str,
+        path: str,
         params: dict[str, str],
         headers: dict[str, str],
         destination: Path,
         chunk_size: int,
-        *,
-        auth: bool,
     ) -> StreamedFile:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        resp = await self._send("GET", url, params=params, headers=headers, stream=True, auth=auth)
+        resp = await self._send("GET", path, target="download", params=params, headers=headers, stream=True)
         response_headers = dict(resp.headers)
         written = await _write_stream_to_path(resp, destination, chunk_size)
         return StreamedFile.from_headers(response_headers, destination, written)
@@ -858,7 +851,7 @@ class B2Client:
         b2_content_encoding: str | None = None,
         b2_content_type: str | None = None,
     ) -> StreamedFile:
-        headers, use_auth = self._download_headers(
+        headers = self._download_headers(
             byte_range=byte_range,
             sse_c_algorithm=sse_c_algorithm,
             sse_c_key_b64=sse_c_key_b64,
@@ -873,9 +866,8 @@ class B2Client:
             b2_content_encoding=b2_content_encoding,
             b2_content_type=b2_content_type,
         )
-        await self.ensure_authorized()
-        url = self._download_url("b2_download_file_by_id")
-        return await self._stream_to(url, params, headers, destination, chunk_size, auth=use_auth)
+        path = f"/b2api/{self.api_version}/b2_download_file_by_id"
+        return await self._stream_to(path, params, headers, destination, chunk_size)
 
     async def stream_download_by_name(
         self,
@@ -895,8 +887,7 @@ class B2Client:
         b2_content_encoding: str | None = None,
         b2_content_type: str | None = None,
     ) -> StreamedFile:
-        await self.ensure_authorized()
-        headers, use_auth = self._download_headers(
+        headers = self._download_headers(
             byte_range=byte_range,
             download_auth_token=download_auth_token,
             sse_c_algorithm=sse_c_algorithm,
@@ -911,8 +902,8 @@ class B2Client:
             b2_content_encoding=b2_content_encoding,
             b2_content_type=b2_content_type,
         )
-        url = self._by_name_url(bucket_name, file_name)
-        return await self._stream_to(url, params, headers, destination, chunk_size, auth=use_auth)
+        path = self._by_name_path(bucket_name, file_name)
+        return await self._stream_to(path, params, headers, destination, chunk_size)
 
     async def start_large_file(
         self,
@@ -927,8 +918,6 @@ class B2Client:
             ServerSideEncryptionValue | RemoteServerSideEncryptionConfiguration | dict[str, Any] | None
         ) = None,
     ) -> FileVersion:
-        await self.ensure_authorized()
-
         if content_type is None:
             content_type = _guess_mimetype(file_name)
 
@@ -947,14 +936,11 @@ class B2Client:
             body["fileRetention"] = _request_dict(file_retention)
         if server_side_encryption is not None:
             body["serverSideEncryption"] = _request_dict(server_side_encryption)
-        url = self._api_url("b2_start_large_file")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_start_large_file", body)
         return FileVersion.from_dict(data)
 
     async def get_upload_part_url(self, file_id: str) -> UploadPartUrl:
-        await self.ensure_authorized()
-        url = self._api_url("b2_get_upload_part_url")
-        data = await self._get_json(url, {"fileId": file_id})
+        data = await self._get_json("b2_get_upload_part_url", {"fileId": file_id})
         return UploadPartUrl.from_dict(data)
 
     async def upload_part(
@@ -983,9 +969,7 @@ class B2Client:
         if sse_c_key_md5_b64 is not None:
             headers["X-Bz-Server-Side-Encryption-Customer-Key-Md5"] = sse_c_key_md5_b64
 
-        resp = await self._send(
-            "POST", upload_part_url.upload_url, data=data, headers=headers, auth=False, retry=False
-        )
+        resp = await self._send("POST", upload_part_url.upload_url, data=data, headers=headers, target="upload")
         return Part.from_dict(resp.json())
 
     async def upload_part_with_retry(
@@ -1043,7 +1027,6 @@ class B2Client:
             ServerSideEncryptionValue | RemoteServerSideEncryptionConfiguration | dict[str, Any] | None
         ) = None,
     ) -> Part:
-        await self.ensure_authorized()
         body: dict[str, Any] = {"sourceFileId": source_file_id, "largeFileId": large_file_id, "partNumber": part_number}
         if byte_range is not None:
             body["range"] = byte_range
@@ -1051,32 +1034,25 @@ class B2Client:
             body["sourceServerSideEncryption"] = _request_dict(source_server_side_encryption)
         if destination_server_side_encryption is not None:
             body["destinationServerSideEncryption"] = _request_dict(destination_server_side_encryption)
-        url = self._api_url("b2_copy_part")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_copy_part", body)
         return Part.from_dict(data)
 
     async def finish_large_file(self, file_id: str, part_sha1_array: list[str]) -> FileVersion:
-        await self.ensure_authorized()
         body = {"fileId": file_id, "partSha1Array": part_sha1_array}
-        url = self._api_url("b2_finish_large_file")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_finish_large_file", body)
         return FileVersion.from_dict(data)
 
     async def cancel_large_file(self, file_id: str) -> dict[str, str]:
-        await self.ensure_authorized()
         body = {"fileId": file_id}
-        url = self._api_url("b2_cancel_large_file")
-        return await self._post_json(url, body)
+        return await self._post_json("b2_cancel_large_file", body)
 
     async def list_parts(
         self, file_id: str, start_part_number: int | None = None, max_part_count: int = 1000
     ) -> PartsListPage:
-        await self.ensure_authorized()
         params: dict[str, Any] = {"fileId": file_id, "maxPartCount": max_part_count}
         if start_part_number is not None:
             params["startPartNumber"] = start_part_number
-        url = self._api_url("b2_list_parts")
-        data = await self._get_json(url, params)
+        data = await self._get_json("b2_list_parts", params)
         return PartsListPage.from_dict(data)
 
     async def iter_parts(self, file_id: str, *, page_size: int = 1000) -> AsyncIterator[Part]:
@@ -1096,17 +1072,13 @@ class B2Client:
         start_file_id: str | None = None,
         max_file_count: int = 100,
     ) -> FileListResponse:
-        await self.ensure_authorized()
         params: dict[str, Any] = {"bucketId": bucket_id, "maxFileCount": max_file_count}
         if name_prefix is not None:
             params["namePrefix"] = name_prefix
         if start_file_id is not None:
             params["startFileId"] = start_file_id
-        url = self._api_url("b2_list_unfinished_large_files")
-        data = await self._get_json(url, params)
-        page = FileListResponse.from_dict(data)
-        page.next_file_id = data.get("nextFileId")
-        return page
+        data = await self._get_json("b2_list_unfinished_large_files", params)
+        return FileListResponse.from_dict(data)
 
     async def iter_unfinished_large_files(
         self,
@@ -1146,7 +1118,6 @@ class B2Client:
             ServerSideEncryptionValue | RemoteServerSideEncryptionConfiguration | dict[str, Any] | None
         ) = None,
     ) -> FileVersion:
-        await self.ensure_authorized()
         body: dict[str, Any] = {"sourceFileId": source_file_id, "fileName": new_file_name}
         if destination_bucket_id is not None:
             body["destinationBucketId"] = destination_bucket_id
@@ -1167,17 +1138,14 @@ class B2Client:
         if destination_server_side_encryption is not None:
             body["destinationServerSideEncryption"] = _request_dict(destination_server_side_encryption)
 
-        url = self._api_url("b2_copy_file")
-        data = await self._post_json(url, body)
+        data = await self._post_json("b2_copy_file", body)
         return FileVersion.from_dict(data)
 
     async def update_file_legal_hold(
         self, file_name: str, file_id: str, legal_hold: Literal["on", "off"]
     ) -> dict[str, Any]:
-        await self.ensure_authorized()
         body = {"fileName": file_name, "fileId": file_id, "legalHold": legal_hold}
-        url = self._api_url("b2_update_file_legal_hold")
-        return await self._post_json(url, body)
+        return await self._post_json("b2_update_file_legal_hold", body)
 
     async def update_file_retention(
         self,
@@ -1186,7 +1154,6 @@ class B2Client:
         file_retention: FileRetentionValue | dict[str, Any],
         bypass_governance: bool = False,
     ) -> dict[str, Any]:
-        await self.ensure_authorized()
         body: dict[str, Any] = {
             "fileName": file_name,
             "fileId": file_id,
@@ -1194,8 +1161,7 @@ class B2Client:
         }
         if bypass_governance:
             body["bypassGovernance"] = True
-        url = self._api_url("b2_update_file_retention")
-        return await self._post_json(url, body)
+        return await self._post_json("b2_update_file_retention", body)
 
 
 class UploadUrlPool:

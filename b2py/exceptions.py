@@ -47,9 +47,7 @@ def parse_retry_after(value: str | None) -> float | None:
 
 
 class B2Error(Exception):
-    def __init__(
-        self, status: int, code: str, message: str, raw: Any = None, retry_after: float | None = None
-    ) -> None:
+    def __init__(self, status: int, code: str, message: str, raw: Any = None, retry_after: float | None = None) -> None:
         self.status = status
         self.code = code
         self.message = message
@@ -202,6 +200,7 @@ def error_from_response(resp: Response) -> B2Error:
     except Exception:
         body = resp.text
     return from_response(resp.status_code, body, parse_retry_after(resp.headers.get("Retry-After")))
+
 
 async def error_from_async_response(resp: Any) -> B2Error:
     body: Any
